@@ -8,9 +8,9 @@
  * - Every memory is embedded on save; the vector and the model that produced
  *   it are stored in the entry.
  * - On each user prompt, the prompt is embedded and memories are ranked by
- *   cosine similarity. Only the most relevant memories (up to a token budget)
- *   are injected into the system prompt — they are never shown as chat
- *   messages.
+ *   cosine similarity. The relevant memories are appended to the user prompt
+ *   (not the system prompt), so the system prompt stays stable and the
+ *   prefix cache is preserved. Only the current user message changes.
  * - If the embedding server is unreachable, or nothing clears the relevance
  *   bar, all memories are injected (the previous "inject all" behavior), so
  *   memory is never silently lost.
@@ -198,30 +198,8 @@ function hasUsableEmbedding(entry: MemoryEntry, queryVector: number[]): boolean 
 }
 
 // ---------------------------------------------------------------------------
-// Query extraction, selection, and rendering
+// Query selection and rendering
 // ---------------------------------------------------------------------------
-
-/**
- * Extract the query text from a before_agent_start event.
- * User prompts carry `prompt`; custom messages (pi.sendMessage with
- * triggerTurn) carry a message with string or content-part array.
- */
-function eventQueryText(event: { messageType: string; prompt?: string; message?: unknown }): string {
-	if (event.messageType === "user") return typeof event.prompt === "string" ? event.prompt : "";
-	const message = event.message as { content?: unknown } | undefined;
-	if (!message) return "";
-	if (typeof message.content === "string") return message.content;
-	if (Array.isArray(message.content)) {
-		return message.content
-			.filter((part): part is { type: string; text: string } =>
-				typeof part === "object" && part !== null &&
-				(part as { type?: string }).type === "text" &&
-				typeof (part as { text?: string }).text === "string")
-			.map((part) => part.text)
-			.join("\n");
-	}
-	return "";
-}
 
 /**
  * Rank memories against the query vector and select the relevant subset.
@@ -513,20 +491,23 @@ export default function memoryExtension(pi: ExtensionAPI) {
 		void ensureEmbeddings(ctx.cwd);
 	});
 
-	pi.on("before_agent_start", async (event, ctx) => {
-		const query = eventQueryText(event);
+	pi.on("input", async (event, ctx) => {
+		// Skip extension sources to avoid recursion
+		if (event.source === "extension") return { action: "continue" };
+
+		const query = event.text;
+		if (!query.trim()) return { action: "continue" };
+
 		let section = "";
 
-		if (query.trim()) {
-			try {
-				const queryVector = await embedOne(query.trim().slice(0, MAX_EMBED_CHARS));
-				const selected = selectRelevantMemories(globalStore, projectStore, queryVector);
-				if (selected.length > 0) {
-					section = renderSelectedMemories(selected);
-				}
-			} catch (err) {
-				console.warn(`[pi-memory] embedding lookup failed; injecting all memories: ${err}`);
+		try {
+			const queryVector = await embedOne(query.trim().slice(0, MAX_EMBED_CHARS));
+			const selected = selectRelevantMemories(globalStore, projectStore, queryVector);
+			if (selected.length > 0) {
+				section = renderSelectedMemories(selected);
 			}
+		} catch (err) {
+			console.warn(`[pi-memory] embedding lookup failed; injecting all memories: ${err}`);
 		}
 
 		if (!section) {
@@ -535,8 +516,12 @@ export default function memoryExtension(pi: ExtensionAPI) {
 			section = renderAllMemories(globalStore, projectStore);
 		}
 
+		// Append the memory section to the user prompt (not the system prompt).
+		// This keeps the system prompt stable (cacheable) and only changes the
+		// current user message, which changes every turn anyway.
 		return {
-			systemPrompt: event.systemPrompt + "\n\n" + section,
+			action: "transform",
+			text: `${query}\n\n${section}`,
 		};
 	});
 
