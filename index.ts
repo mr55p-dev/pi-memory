@@ -12,8 +12,9 @@
  *   (not the system prompt), so the system prompt stays stable and the
  *   prefix cache is preserved. Only the current user message changes.
  * - If the embedding server is unreachable, or nothing clears the relevance
- *   bar, all memories are injected (the previous "inject all" behavior), so
- *   memory is never silently lost.
+ *   bar, no memories are injected (there is no "inject all" fallback).
+ * - Each injected entry shows only its category tag, date, and text; the id
+ *   and source are kept in the stored data but hidden from the model.
  *
  * Commands:
  * - /remember <text> — save to global memory (default)
@@ -257,6 +258,8 @@ function selectRelevantMemories(globalStore: MemoryStore, projectStore: MemorySt
 
 /**
  * Render the selected memories for injection, grouped by scope.
+ * Only the category tag, date, and text are shown to the model; the id and
+ * source are kept in the stored data but hidden from the injected output.
  */
 function renderSelectedMemories(selected: ScoredMemory[]): string {
 	const globalEntries = selected.filter((c) => c.scope === "global");
@@ -267,18 +270,14 @@ function renderSelectedMemories(selected: ScoredMemory[]): string {
 	if (globalEntries.length > 0) {
 		output += "\n### Global memories (apply to all projects)\n";
 		for (const { entry } of globalEntries) {
-			const date = entry.created.split("T")[0];
-			const tag = entry.category ? ` [${entry.category}]` : "";
-			output += `- ${entry.text}${tag} (id: ${entry.id}, created: ${date}, source: ${entry.source})\n`;
+			output += `- ${formatMemoryLine(entry)}\n`;
 		}
 	}
 
 	if (projectEntries.length > 0) {
 		output += "\n### Project memories (apply to this project only)\n";
 		for (const { entry } of projectEntries) {
-			const date = entry.created.split("T")[0];
-			const tag = entry.category ? ` [${entry.category}]` : "";
-			output += `- ${entry.text}${tag} (id: ${entry.id}, created: ${date}, source: ${entry.source})\n`;
+			output += `- ${formatMemoryLine(entry)}\n`;
 		}
 	}
 
@@ -286,38 +285,14 @@ function renderSelectedMemories(selected: ScoredMemory[]): string {
 }
 
 /**
- * Render all memories (the previous "inject all" behavior), used as the
- * fallback when retrieval fails or returns nothing.
+ * Format a single memory entry for injection: category tag, date, then text.
+ * The id and source are intentionally omitted — they are for management and
+ * /forget, not for the model.
  */
-function renderAllMemories(globalStore: MemoryStore, projectStore: MemoryStore): string {
-	const globalEntries = globalStore.entries;
-	const projectEntries = projectStore.entries;
-
-	if (globalEntries.length === 0 && projectEntries.length === 0) {
-		return "No memories yet. Use /remember to add memories, or the remember tool to save ones you learn.";
-	}
-
-	let output = "";
-
-	if (globalEntries.length > 0) {
-		output += "## Global memories (apply to all projects)\n";
-		for (const entry of globalEntries) {
-			const date = entry.created.split("T")[0];
-			const tag = entry.category ? ` [${entry.category}]` : "";
-			output += `- ${entry.text}${tag} (id: ${entry.id}, created: ${date}, source: ${entry.source})\n`;
-		}
-	}
-
-	if (projectEntries.length > 0) {
-		output += "\n## Project memories (apply to this project only)\n";
-		for (const entry of projectEntries) {
-			const date = entry.created.split("T")[0];
-			const tag = entry.category ? ` [${entry.category}]` : "";
-			output += `- ${entry.text}${tag} (id: ${entry.id}, created: ${date}, source: ${entry.source})\n`;
-		}
-	}
-
-	return output;
+function formatMemoryLine(entry: MemoryEntry): string {
+	const date = entry.created.split("T")[0];
+	const tag = entry.category ? ` [${entry.category}]` : "";
+	return `${date}${tag} — ${entry.text}`;
 }
 
 function parseArgumentFlags(args: string): { text: string; scope: "global" | "project" } {
@@ -507,14 +482,13 @@ export default function memoryExtension(pi: ExtensionAPI) {
 				section = renderSelectedMemories(selected);
 			}
 		} catch (err) {
-			console.warn(`[pi-memory] embedding lookup failed; injecting all memories: ${err}`);
+			console.warn(`[pi-memory] embedding lookup failed: ${err}`);
 		}
 
-		if (!section) {
-			// Retrieval failed or returned nothing: fall back to injecting
-			// all memories (the previous behavior).
-			section = renderAllMemories(globalStore, projectStore);
-		}
+		// If nothing was selected (or the embedding server is down), inject
+		// nothing. There is no "inject all" fallback: the model only ever sees
+		// memories that are actually relevant to the current prompt.
+		if (!section) return { action: "continue" };
 
 		// Append the memory section to the user prompt (not the system prompt).
 		// This keeps the system prompt stable (cacheable) and only changes the
