@@ -11,9 +11,12 @@ semantic retrieval**.
   are semantically relevant (via cosine similarity), under a token budget.
 - **The model can save memories itself** via the `remember` tool (with scope
   parameter), and users can save them via `/remember`.
+- Each memory is injected **at most once per chat**: the ids of memories
+  already present in a session's context are tracked, so later turns of the
+  same chat are not re-injected with them. A fresh chat starts with an empty
+  record.
 - If the embedding server is unreachable, or nothing clears the relevance bar,
-  it falls back to injecting all memories (the previous behavior), so memory is
-  never silently lost.
+  no memories are injected (there is no "inject all" fallback).
 
 ## How retrieval works
 
@@ -25,9 +28,13 @@ semantic retrieval**.
 3. A relevance bar keeps the signal high: a memory must clear either an
    absolute floor (`0.5`) or `0.65` of the best match's similarity, whichever
    is higher. At most `12` memories are injected, within a `2500`-token budget.
-4. Only the selected memories are injected, via the **system prompt** — they
-   are never shown as chat messages.
-5. Entries without a usable embedding (e.g. saved while the server was down)
+4. Selected memories are de-duplicated per chat: ids already injected into the
+   session's context are skipped, so the same memory is never injected into
+   the same chat twice. A fresh chat starts with an empty record.
+5. Only the selected memories are injected, as a **separate hidden message**
+   that follows the user prompt — the user message stays exactly as typed,
+   the system prompt stays stable, and the prefix cache is preserved.
+6. Entries without a usable embedding (e.g. saved while the server was down)
    are re-indexed in the background on the next session start, and are treated
    as unranked filler until then.
 

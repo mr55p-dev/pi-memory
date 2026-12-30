@@ -8,9 +8,15 @@
  * - Every memory is embedded on save; the vector and the model that produced
  *   it are stored in the entry.
  * - On each user prompt, the prompt is embedded and memories are ranked by
- *   cosine similarity. The relevant memories are appended to the user prompt
- *   (not the system prompt), so the system prompt stays stable and the
- *   prefix cache is preserved. Only the current user message changes.
+ *   cosine similarity. The relevant memories are injected as a separate
+ *   hidden message (display: false) that follows the user message, so the
+ *   user message stays exactly as typed and the system prompt stays stable
+ *   and the prefix cache is preserved. Only the injected memory message
+ *   changes.
+ * - Each memory is injected at most once per chat: the ids of memories
+ *   already present in a session's context are tracked, so later turns of
+ *   the same chat are not re-injected with them. A fresh chat starts with
+ *   an empty record.
  * - If the embedding server is unreachable, or nothing clears the relevance
  *   bar, no memories are injected (there is no "inject all" fallback).
  * - Each injected entry shows only its category tag, date, and text; the id
@@ -217,7 +223,7 @@ function hasUsableEmbedding(entry: MemoryEntry, queryVector: number[]): boolean 
  *   always fit
  *
  * Returns an empty array when nothing is relevant (or nothing is embeddable);
- * the caller then falls back to injecting all memories.
+ * the caller then injects nothing — there is no "inject all" fallback.
  */
 function selectRelevantMemories(globalStore: MemoryStore, projectStore: MemoryStore, queryVector: number[]): ScoredMemory[] {
 	const all: ScoredMemory[] = [];
@@ -315,6 +321,21 @@ function parseArgumentFlags(args: string): { text: string; scope: "global" | "pr
 export default function memoryExtension(pi: ExtensionAPI) {
 	let globalStore: MemoryStore = { version: 1, entries: [] };
 	let projectStore: MemoryStore = { version: 1, entries: [] };
+
+	/** Ids of memories already injected into each session's context, keyed by
+	 *  session file. Ensures the same memory is not injected into the same
+	 *  chat more than once: later turns of a chat only receive memories that
+	 *  have not been injected into it yet. A fresh session starts empty. */
+	const injectedBySession = new Map<string, Set<string>>();
+
+	function injectedIdsFor(sessionKey: string): Set<string> {
+		let ids = injectedBySession.get(sessionKey);
+		if (!ids) {
+			ids = new Set();
+			injectedBySession.set(sessionKey, ids);
+		}
+		return ids;
+	}
 
 	function getGlobalPath(): string {
 		return join(getAgentDir(), "memories.json");
@@ -466,36 +487,48 @@ export default function memoryExtension(pi: ExtensionAPI) {
 		void ensureEmbeddings(ctx.cwd);
 	});
 
-	pi.on("input", async (event, ctx) => {
-		// Skip extension sources to avoid recursion
-		if (event.source === "extension") return { action: "continue" };
+	pi.on("before_agent_start", async (event, ctx) => {
+		// Only inject for user prompts, not for custom messages
+		if (event.messageType !== "user") return;
 
-		const query = event.text;
-		if (!query.trim()) return { action: "continue" };
+		const query = event.prompt;
+		if (!query.trim()) return;
 
-		let section = "";
+		// Per-chat dedupe: a memory already injected into this session's context
+		// is not injected again on later turns of the same chat.
+		const sessionKey = ctx.sessionManager.getSessionFile() ?? "";
+		const alreadyInjected = injectedIdsFor(sessionKey);
+
+		let selected: ScoredMemory[] = [];
 
 		try {
 			const queryVector = await embedOne(query.trim().slice(0, MAX_EMBED_CHARS));
-			const selected = selectRelevantMemories(globalStore, projectStore, queryVector);
-			if (selected.length > 0) {
-				section = renderSelectedMemories(selected);
-			}
+			selected = selectRelevantMemories(globalStore, projectStore, queryVector).filter(
+				(candidate) => !alreadyInjected.has(candidate.entry.id),
+			);
 		} catch (err) {
 			console.warn(`[pi-memory] embedding lookup failed: ${err}`);
 		}
 
-		// If nothing was selected (or the embedding server is down), inject
-		// nothing. There is no "inject all" fallback: the model only ever sees
-		// memories that are actually relevant to the current prompt.
-		if (!section) return { action: "continue" };
+		// If nothing was selected (or the embedding server is down, or every
+		// relevant memory was already injected into this chat), inject nothing.
+		// There is no "inject all" fallback: the model only ever sees memories
+		// that are actually relevant to the current prompt.
+		if (selected.length === 0) return;
 
-		// Append the memory section to the user prompt (not the system prompt).
-		// This keeps the system prompt stable (cacheable) and only changes the
-		// current user message, which changes every turn anyway.
+		for (const { entry } of selected) alreadyInjected.add(entry.id);
+		const section = renderSelectedMemories(selected);
+
+		// Inject the memory as a hidden custom message that follows the user prompt.
+		// This keeps the user message stable (exactly as typed) and the system
+		// prompt unchanged (cacheable). The memory is invisible in the transcript
+		// but the model receives it.
 		return {
-			action: "transform",
-			text: `${query}\n\n${section}`,
+			message: {
+				customType: "pi-memory",
+				content: section,
+				display: false,
+			},
 		};
 	});
 
