@@ -1,1 +1,27 @@
-{"name": "pi-memory", "version": "0.1.0", "description": "Pi extension: persistent global + per-project memory, injected into the system prompt, with model-callable remember tool", "type": "module", "main": "index.ts", "pi": {"extensions": ["./index.ts"]}, "keywords": ["pi-package", "pi-extension", "pi-web-plugin", "memory", "persistent-context"]}
+{
+  "name": "pi-memory",
+  "version": "0.2.0",
+  "description": "Pi extension: persistent global + per-project memory, injected into the system prompt, with model-callable remember tool",
+  "type": "module",
+  "main": "index.ts",
+  "pi": {
+    "extensions": ["./index.ts"]
+  },
+  "piWeb": {
+    "plugins": [
+      {
+        "id": "pi-memory",
+        "defaultEnabled": true,
+        "serverModule": "server-plugin.js",
+        "machineSpecific": true
+      }
+    ]
+  },
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-web-plugin",
+    "memory",
+    "persistent-context"
+  ]
+}
